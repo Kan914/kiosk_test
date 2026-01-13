@@ -1,0 +1,1128 @@
+/*
+*/
+#include <stdio.h>
+#include <string.h>
+#include "ftd2xx.h"
+
+#define Enable_BillStack 1
+
+static FT_HANDLE g_ftHandle;
+static BYTE g_data[0x100];
+
+static int g_nErrorCode;
+static int g_nPaymentAmount;
+static int g_bBV;
+#if Enable_BillStack
+static int g_creditBV;
+#endif /*Enable_BillStack*/
+
+typedef struct tagCData {
+	int C10;
+	int C50;
+	int C100;
+	int C500;
+} CData;
+
+typedef struct tagCMData {
+	CData IN;
+	/*つり銭設定可能枚数*/
+	CData AMAX, MMAX;
+	/*つり銭保有枚数*/
+	CData ACUR, MCUR;
+
+	/*つり銭設定可能枚数*/
+	CData OUTABLE;
+
+	/*つり銭保有枚数*/
+	CData OUT;
+
+	DWORD Status;
+	DWORD Error;
+	BYTE Version;
+	BYTE Code;
+} CMData;
+
+typedef struct tagBData {
+	int B1K;
+	int B2K;
+} BData;
+
+typedef struct tagBVData {
+	BData IN;
+	BData OUTABLE;
+#if Enable_BillStack
+	BData STACK;
+#endif /*Enable_BillStack*/
+	BData OUT;
+
+	DWORD Status;
+	DWORD Error;
+	BYTE Version;
+	BYTE Code;
+} BVData;
+
+#define CMSTS_InAble 0x01
+#define CMSTS_Inventory 0x02
+#define CMSTS_OutAble 0x04
+#define CMSTS_ReturnLever 0x08
+#define CMSTS_OutDone 0x10
+#define CMSTS_ClearDone 0x20
+#define CMSTS_DisableInventory 0x40
+#define CMSTS_ChangeChange 0x80
+
+#define BVSTS_InAble 0x0001
+#define BVSTS_Collecting 0x0002
+#define BVSTS_NoSubsequent 0x0004
+#define BVSTS_OutDone 0x0008
+#define BVSTS_ClearDone 0x0010
+#define BVSTS_IdentifyProgress 0x0020
+#define BVSTS_CollectingProgress 0x0040
+#define BVSTS_RefundProgress 0x0080
+#define BVSTS_InAble1K 0x0100
+#define BVSTS_InAble2K 0x1000
+#define BVSTS_PullOut 0x8000
+
+#define CMERR_Generic 0x0001
+#define CMERR_Workable 0x0002
+#define CMERR_Acepter 0x0008
+#define CMERR_EmptySWC10 0x0010
+#define CMERR_EmptySWC50 0x0020
+#define CMERR_EmptySWC100 0x0040
+#define CMERR_EmptySWC500 0x0080
+#define CMERR_EmptySW (CMERR_EmptySWC10 | CMERR_EmptySWC50 | CMERR_EmptySWC100 | CMERR_EmptySWC500)
+#define CMERR_ReturnLever 0x1000
+#define CMERR_Payout 0x2000
+#define CMERR_SafetySW 0x4000
+#define CMERR_PulseSW 0x8000
+
+#define BVERR_Generic 0x01
+#define BVERR_Identify 0x04
+#define BVERR_Stacker 0x08
+#define BVERR_Jam 0x10
+#define BVERR_Payout 0x20
+#define BVERR_BoxFull 0x80
+
+static CMData g_dataCM, g_prevCM;
+static BVData g_dataBV, g_prevBV;
+
+static int PaPay_getRemainAmount_();
+
+/////////////////////////////////////////////////////////////////////////////
+static FT_HANDLE OpenComPort(void)
+{
+	FT_HANDLE ftHandle = NULL;
+	FT_STATUS ftStatus;
+	ftStatus = FT_SetVIDPID( 0x16c9, 0x1403 );
+	if (!FT_SUCCESS(ftStatus)){
+		printf("FT_SetVIDPID failed\n");
+		return NULL;
+	}
+
+	// FTポートオープン
+	ftStatus = FT_OpenEx((PVOID)"OCT CBEZ-Pro V4",FT_OPEN_BY_DESCRIPTION,&ftHandle);
+	if (!FT_SUCCESS(ftStatus)){
+		printf("FT_OpenEx failed\n");
+		return NULL;
+	}
+	FT_ResetDevice(ftHandle);
+
+	// FTポート初期化
+	ftStatus=FT_SetBaudRate(ftHandle, 38400 );
+	if( !FT_SUCCESS(ftStatus) ){
+		printf("FT_SetBaudRate failed\n");
+		goto close;
+	}
+	ftStatus=FT_SetDataCharacteristics(
+		ftHandle, FT_BITS_8, FT_STOP_BITS_1, FT_PARITY_NONE );
+	if( !FT_SUCCESS(ftStatus) ){
+		printf("FT_SetDataCharacteristics failed\n");
+		goto close;
+	}
+
+	ftStatus=FT_SetFlowControl(
+		ftHandle, FT_FLOW_NONE, NULL, NULL );
+	if( !FT_SUCCESS(ftStatus) ){
+		printf("FT_SetFlowControl failed\n");
+		goto close;
+	}
+
+	ftStatus=FT_SetChars(
+		ftHandle, 0, 0, 0, 0 );
+	if( !FT_SUCCESS(ftStatus) ){
+		printf("FT_SetChars failed\n");
+		goto close;
+	}
+
+	FT_SetTimeouts( ftHandle, 500, 500 );
+	ftStatus=FT_Purge( ftHandle, FT_PURGE_TX|FT_PURGE_RX );
+	if( !FT_SUCCESS(ftStatus) ){
+		printf("FT_Purge failed\n");
+		goto close;
+	}
+	return ftHandle;
+
+close:
+	if( ftHandle!=NULL )
+	{
+		FT_Close(ftHandle);
+		ftHandle=NULL;
+	}
+
+	return NULL;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int CBEZTxRx(BYTE CMD, int *SIZE, BYTE *DATA)
+{
+	FT_STATUS ftStatus;
+	BYTE TxData[0x100];
+	BYTE RxData[0x100];
+	BYTE TxSize=0;
+	BYTE RxSize=0;
+
+	DWORD dwRead;
+	DWORD dwWritten;
+
+	BYTE fcc,ack;
+	int i=0;
+
+	// 送信コマンドフレーム生成
+	TxData[0]=CMD;
+	TxData[1]=~CMD;
+
+	if( SIZE!=NULL && DATA!=NULL && *SIZE!=0 )
+	{
+		// 送信データフレーム生成
+		int bc;
+		bc=*SIZE;
+
+		TxData[2] = (BYTE)bc;
+		fcc = (BYTE)bc;
+		for(i = 0; i < bc; i++)
+		{
+			TxData[3+i]=DATA[i];
+			fcc^=DATA[i];
+		}
+		TxData[3+i]=fcc;
+		TxSize=i+4;
+	}
+	else
+		TxSize=2;
+
+	// 受信バッファをダミーリード
+	// バッファパージ
+	ftStatus=FT_Purge( g_ftHandle, FT_PURGE_TX|FT_PURGE_RX );
+	if( !FT_SUCCESS(ftStatus) )
+		return(-1);
+
+	// コマンド発行
+	ftStatus=FT_Write(g_ftHandle, TxData, TxSize, &dwWritten);
+	if( !FT_SUCCESS(ftStatus) )
+		return(-2);
+
+	// 応答確認
+	ftStatus=FT_Read(g_ftHandle, &ack, 1, &dwRead);
+	if( !FT_SUCCESS(ftStatus) )
+		return(-3);
+	if( dwRead!=1 )
+		return(-4);		// 無応答
+
+	if( (CMD&0x07)==0x01 )
+	{
+		if( ack!=0x11 && ack!=0x33 )
+			return(ack);	// 応答データフレームなし
+	}
+	else
+	{
+		if( ack!=0x22 && ack!=0x33 )
+			return(ack);	// 応答データフレームなし
+	}
+
+	// 応答データフレーム受信
+	ftStatus=FT_Read(g_ftHandle, &RxSize, 1, &dwRead);
+	if( !FT_SUCCESS(ftStatus) )
+		return(-5);
+	if( dwRead!=1 )
+		return(-6);		// 無応答
+
+	ftStatus=FT_Read(g_ftHandle, &RxData, RxSize+1, &dwRead);
+	if( !FT_SUCCESS(ftStatus) )
+		return(-7);
+	if( dwRead!=(RxSize+1) )
+		return(-8);		// 応答異常
+
+	if( SIZE==NULL || DATA==NULL )
+		return(ack);	// 応答データフレーム無視
+
+	// FCCチェック
+	fcc = RxSize;
+	for(i=0;i<RxSize;i++)
+	{
+		DATA[i]=RxData[i];
+		fcc^=RxData[i];
+	}
+	*SIZE=RxSize;
+	if( fcc!=RxData[i] )
+		return(-9);		// FCC不一致
+
+	return(ack);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int CheckCBEZ(void)
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+
+	// CBEZへ スタンバイコマンド発行
+	result = CBEZTxRx( 0xF0, NULL, NULL );
+	if( result != 0x11 ){
+		printf("CBEZが見つかりません.\n");
+		return 0;
+	}
+
+	// CBEZへ 一括要求コマンド発行
+	size = 0;
+	result = CBEZTxRx( 0xF1, &size, data );
+
+	printf("CBEZと接続しました.\n");
+	printf("%s\n", &data[23]);
+	return 1;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int updateCM(const BYTE *data,int size);
+static int StandbyCM(void)
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+
+	memset(&g_dataCM, 0, sizeof(g_dataCM));
+	g_prevCM = g_dataCM;
+
+	// C/Mへ スタンバイコマンド発行
+	result = CBEZTxRx( 0x60, NULL, NULL );
+	if( result != 0x11 ){
+		printf("C/Mが準備できていません.#1\n");
+		return 0;
+	}
+
+	// C/Mへ 一括要求コマンド発行
+	result = CBEZTxRx( 0x61, &size, data ); //一括要求
+	if( result != 0x11 && result != 0x33 ){
+		printf("C/Mが準備できていません.#2\n");
+		return 0;
+	}
+	updateCM( data, size );
+
+	printf("C/Mの接続を確認しました.\n");
+	return 1;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int updateBV(const BYTE *data,int size);
+static int StandbyBV(void)
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+
+	memset(&g_dataBV, 0, sizeof(g_dataBV));
+	g_prevBV = g_dataBV;
+#if Enable_BillStack
+	g_creditBV = 0;
+#endif /*Enable_BillStack*/
+
+	// B/Vへ スタンバイコマンド発行
+	result = CBEZTxRx( 0x58, NULL, NULL );
+	if( result != 0x11 ){
+		printf("B/Vが準備できていません.\n");
+		return 0;
+	}
+
+	// B/Vへ 一括要求コマンド発行
+	result = CBEZTxRx( 0x59, &size, data ); //一括要求
+	if( result!=0x11 && result!=0x33 ){
+		printf("B/Vが準備できていません.\n");
+		return 0;
+	}
+	updateBV( data, size );
+
+	printf("B/Vの接続を確認しました.\n");
+	return 1;
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int calcBCD(int data)
+{
+	int value = ((data>>4) & 0x0F) * 10 + (data & 0x0F);
+	return value;
+}
+static int calcBCD2(int data1,int data2)
+{
+	int value = ((data1>>4) & 0x0F) * 10 + (data1 & 0x0F) +
+		((data2>>4) & 0x0F) * 1000 + (data2 & 0x0F) * 100;
+	return value;
+}
+static void calcCData(const BYTE *data,CData &cdata)
+{
+	cdata.C10 = calcBCD( data[0] );
+	cdata.C50 = calcBCD( data[1] );
+	cdata.C100 = calcBCD( data[2] );
+	cdata.C500 = calcBCD( data[3] );
+}
+static void calcCData2(const BYTE *data,CData &cdata)
+{
+	cdata.C10 = calcBCD2( data[0], data[1] );
+	cdata.C50 = calcBCD2( data[2], data[3] );
+	cdata.C100 = calcBCD2( data[4], data[5] );
+	cdata.C500 = calcBCD2( data[6], data[7] );
+}
+
+static void chkBit(const char *name,int change,int data,int bit)
+{
+	if( change & bit )
+		printf("  %s: %d\n", name, (data & bit)? 1: 0);
+}
+
+void printCData(const char *title,const CData &cdata)
+{
+	printf("%s\n", title);
+	printf("  \\10: %d\n", cdata.C10);
+	printf("  \\50: %d\n", cdata.C50);
+	printf("  \\100: %d\n", cdata.C100);
+	printf("  \\500: %d\n", cdata.C500);
+}
+#define Def_updateCData(name_,text_)\
+	if( memcmp(&g_dataCM.name_, &g_prevCM.name_, sizeof(CData)) ){\
+		printCData(text_, g_dataCM.name_);\
+		g_prevCM.name_ = g_dataCM.name_;\
+	}
+#define Def_updateCMSts(name_,text_)\
+	chkBit(text_, change, g_dataCM.Status, CMSTS_##name_);
+
+#define Def_updateCMErr(name_,text_)\
+	chkBit(text_, change, g_dataCM.Error, CMERR_##name_);
+
+static int updateCM(const BYTE *data,int size)
+{
+	int update_credit = 0;
+	const BYTE *p = data;
+	while( size >= 2 ){
+		int bc = p[0];
+		int dc = p[1];
+		switch( dc ){
+		case 0x06:
+			calcCData(p+2, g_dataCM.AMAX );
+			calcCData2(p+6, g_dataCM.MMAX );
+
+			Def_updateCData(AMAX, "つり銭設定可能枚数 自動")
+			Def_updateCData(MMAX, "つり銭設定可能枚数 手動")
+			break;
+		case 0x07:
+			calcCData(p+2, g_dataCM.ACUR );
+			calcCData2(p+6, g_dataCM.MCUR );
+			Def_updateCData(ACUR, "つり銭保有枚数 自動")
+			Def_updateCData(MCUR, "つり銭保有枚数 手動")
+			break;
+		case 0x08:{
+			/* 本データは投入金クリア命令でクリアされます */
+			calcCData(p+2, g_dataCM.IN );
+			//Def_updateCData(g_dataCM.IN, g_prevCM.IN, "投入コイン枚数")
+			if( memcmp(&g_dataCM.IN, &g_prevCM.IN, sizeof(CData)) ){
+				printCData("投入コイン枚数", g_dataCM.IN);
+				g_prevCM.IN = g_dataCM.IN;
+				update_credit = 1;
+			}
+			break;}
+		case 0x09:
+			calcCData(p+2, g_dataCM.OUTABLE );
+			Def_updateCData(OUTABLE, "つり銭払い出し可能枚数")
+			break;
+
+		case 0x0A:
+			calcCData(p+2, g_dataCM.OUT );
+			Def_updateCData(OUT, "払い出し枚数")
+			break;
+		case 0x0B:{
+			g_dataCM.Status = p[2];
+			int change = g_dataCM.Status ^ g_prevCM.Status;
+			if( change ){
+				printf("C/M状態\n");
+				Def_updateCMSts(InAble, "受け入れ可能")
+				Def_updateCMSts(Inventory, "インベントリ中")
+				Def_updateCMSts(OutAble, "つり銭払い出し可能")
+				Def_updateCMSts(ReturnLever, "返却スイッチ")
+				Def_updateCMSts(OutDone, "払い出し終了")
+				Def_updateCMSts(ClearDone, "クリア済")
+				Def_updateCMSts(DisableInventory, "インベントリ動作禁止")
+				Def_updateCMSts(ChangeChange, "つり銭合わせ")
+				g_prevCM.Status = g_dataCM.Status;
+			}
+			break;}
+		case 0x0C:{
+			g_dataCM.Error = p[2] | ((int)p[3]<<8) | ((int)p[4]<<16);
+			int change = g_dataCM.Error ^ g_prevCM.Error;
+			if( change ){
+				printf("C/M異常\n");
+				Def_updateCMErr(Generic, "代表異常")
+				Def_updateCMErr(Workable, "動作可")
+				Def_updateCMErr(Acepter, "アクセプター異常")
+
+				if( g_dataCM.Error & CMERR_EmptySW ){
+					fputs("エンプティスイッチ異常\n", stdout);
+					Def_updateCMErr(EmptySWC10, "10円")
+					Def_updateCMErr(EmptySWC50, "50円")
+					Def_updateCMErr(EmptySWC100, "100円")
+					Def_updateCMErr(EmptySWC500, "500円")
+				}
+				Def_updateCMErr(ReturnLever, "返却スイッチ異常")
+				Def_updateCMErr(Payout, "コイン払い出し不良")
+				Def_updateCMErr(SafetySW, "セーフティスイッチ異常")
+				Def_updateCMErr(PulseSW, "パルススイッチ異常")
+				g_prevCM.Error = g_dataCM.Error;
+			}
+			break;}
+		case 0x0D:
+			g_dataCM.Version = p[2];
+			g_dataCM.Code = p[3];
+			if( g_dataCM.Version != g_prevCM.Version ){
+				printf("CM:Version: %02X\n", g_dataCM.Version);
+				g_prevCM.Version = g_dataCM.Version;
+			}
+			if( g_dataCM.Code != g_prevCM.Code ){
+				printf("CM:Code: %02X\n", g_dataCM.Code);
+				g_prevCM.Code = g_dataCM.Code;
+			}
+			break;
+		case 0x18:
+			//printf("メダル投入枚数\n");
+			break;
+		case 0x19:
+			//printf("メダルつり枚数\n");
+			break;
+		case 0x1A:
+			//printf("メダル払出枚数\n");
+			break;
+		case 0x1B:
+			//printf("メダル受入可能枚数\n");
+			break;
+		}
+		p += (bc+1);
+		size -= (bc+1);
+	}
+	return update_credit;
+}
+#undef Def_updateCData
+#undef Def_updateCMSts
+#undef Def_updateCMErr
+
+/////////////////////////////////////////////////////////////////////////////
+#define Def_updateBVSts(name_,text_)\
+	chkBit(text_, change, g_dataBV.Status, BVSTS_##name_);
+
+#define Def_updateBVErr(name_,text_)\
+	chkBit(text_, change, g_dataBV.Error, BVERR_##name_);
+static int updateBV(const BYTE *data,int size)
+{
+	const BYTE *p = data;
+	int update_credit = 0;
+
+	while( size >= 2 ){
+		int bc = p[0];
+		int dc = p[1];
+		switch( dc ){
+		case 0x18:{
+			/* 挿入紙幣の合計枚数 */
+			g_dataBV.IN.B1K = calcBCD( p[2] );
+#if Enable_BillStack
+			int creditBV = g_dataBV.IN.B1K + g_dataBV.STACK.B1K;
+			if( creditBV != g_creditBV ){
+				g_creditBV = creditBV;
+				printf("挿入紙幣枚数: %d\n", g_creditBV);
+				update_credit = 1;
+			}
+#else
+			if( g_dataBV.IN.B1K != g_prevBV.IN.B1K ){
+				printf("挿入紙幣枚数: %d\n", g_dataBV.IN.B1K);
+				g_prevBV.IN.B1K = g_dataBV.IN.B1K;
+				update_credit = 1;
+			}
+#endif /*Enable_BillStack*/
+			break;}
+		case 0x19:
+			/* つり札として払い出し可能な枚数 */
+			g_dataBV.OUTABLE.B1K = calcBCD( p[2] );
+			if( g_dataBV.OUTABLE.B1K != g_prevBV.OUTABLE.B1K ){
+				printf("つり札枚数: %d\n", g_dataBV.OUTABLE.B1K);
+				g_prevBV.OUTABLE.B1K = g_dataBV.OUTABLE.B1K;
+			}
+			break;
+		case 0x1A:
+			/* 払い出し合計枚数 */
+			g_dataBV.OUT.B1K = calcBCD( p[2] );
+			if( g_dataBV.OUT.B1K != g_prevBV.OUT.B1K ){
+				printf("払い出し金額: %d\n", g_dataBV.OUT.B1K);
+				g_prevBV.OUT.B1K = g_dataBV.OUT.B1K;
+			}
+			break;
+		case 0x1B:{
+			g_dataBV.Status = p[2] | ((int)p[3]<<8) | ((int)p[4]<<16);
+			int change = g_dataBV.Status ^ g_prevBV.Status;
+			if( change ){
+				printf("B/V状態\n");
+				Def_updateBVSts(InAble, "受け入れ可能")
+				Def_updateBVSts(Collecting, "紙幣回収中")
+				Def_updateBVSts(NoSubsequent, "後続金無し")
+				Def_updateBVSts(OutDone, "払い出し終了")
+				Def_updateBVSts(ClearDone, "クリア済")
+				Def_updateBVSts(IdentifyProgress, "識別動作中")
+				Def_updateBVSts(CollectingProgress, "収金動作中")
+				Def_updateBVSts(RefundProgress, "返金動作中")
+				Def_updateBVSts(InAble1K, "1000円 受入れ")
+				Def_updateBVSts(InAble2K, "2000円 受入れ")
+				Def_updateBVSts(PullOut, "引き抜き")
+				g_prevBV.Status = g_dataBV.Status;
+			}
+			break;}
+		case 0x1C:{
+			g_dataBV.Error = p[2] | ((int)p[3]<<8);
+			int change = g_dataBV.Error ^ g_prevBV.Error;
+			if( change ){
+				printf("B/Vデータ異常\n");
+				Def_updateBVErr(Generic, "代表異常")
+				Def_updateBVErr(Identify, "識別部異常")
+				Def_updateBVErr(Stacker, "スタッカー異常")
+				Def_updateBVErr(Jam, "札詰り")
+				Def_updateBVErr(Payout, "紙幣払い出し異常")
+				Def_updateBVErr(BoxFull, "金庫満杯")
+				g_prevBV.Error = g_dataBV.Error;
+			}
+			break;}
+		case 0x1D:{
+			g_dataBV.Version = p[2];
+			g_dataBV.Code = p[3];
+			if( g_dataBV.Version != g_prevBV.Version ){
+				printf("BV:Version: %02X\n", g_dataBV.Version);
+				g_prevBV.Version = g_dataBV.Version;
+			}
+			if( g_dataBV.Code != g_prevBV.Code ){
+				printf("BV:Code: %02X\n", g_dataBV.Code);
+				g_prevBV.Code = g_dataBV.Code;
+			}
+			break;}
+		case 0x1E:
+			//printf("ギフト券\n");
+			break;
+		}
+		p += (bc+1);
+		size -= (bc+1);
+	}
+	return update_credit;
+}
+#undef Def_updateBVSts
+#undef Def_updateBVErr
+
+/////////////////////////////////////////////////////////////////////////////
+static void PaPay_idle_()
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+	int update_credit = 0;
+
+	/*C/M------------------------------------------*/
+	size = 0;
+	result = CBEZTxRx( 0x62, &size, data ); //入力要求
+	if( result != 0x11 ){
+		size = 0;
+		result = CBEZTxRx( 0x61, &size, data ); //一括要求
+		update_credit = updateCM( data, size );
+	}
+
+	if( g_bBV ){
+		/*B/V------------------------------------------*/
+		result = CBEZTxRx( 0x5A, &size, data ); //入力要求
+		if( result != 0x11 ){
+			size = 0;
+			result = CBEZTxRx( 0x59, &size, data ); //一括要求
+			update_credit = updateBV( data, size );
+		}
+	}
+
+	// 金額更新
+	if( update_credit ){
+		printf("投入金額: \\%d\n", PaPay_getRemainAmount_());
+
+		// buzz
+		data[0] = 0x75; /*ブザー操作指示*/
+		data[1] = 0x10;
+		data[2] = 0x20;
+		data[3] = 0x30;
+		data[4] = 0x20;
+		size = 5;
+		result = CBEZTxRx( 0xF3, &size, data ); //11110 011=3
+	}
+
+	if( g_bBV ){
+		if( g_dataBV.IN.B1K != 0 && (g_dataBV.Status & BVSTS_IdentifyProgress) ) /*識別動作中?*/
+		{
+			// 連続紙幣受け入れ
+
+			// 紙幣受け入れ禁止指示
+			data[0] = 0x10;
+			data[1] = 0x00;
+			data[2] = 0x00;
+			size = 3;
+			result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+
+			do{
+				// 後続金なしフラグチェック
+				size = 0;
+				result = CBEZTxRx( 0x59, &size, data ); //一括要求
+				updateBV( data, size );
+			} while( (g_dataBV.Status & BVSTS_NoSubsequent) == 0 );
+
+			// 投入金クリア
+			data[0] = 0x10;
+			data[1] = 0x02;
+			data[2] = 0x00;
+			size = 3;
+			result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+
+			do{
+				// クリア済みチェック
+				size = 0;
+				result = CBEZTxRx( 0x59, &size, data ); //一括要求
+				updateBV( data, size );
+			} while( (g_dataBV.Status & BVSTS_ClearDone) == 0 );
+
+#if Enable_BillStack
+			g_dataBV.IN.B1K = 0;
+			g_dataBV.STACK.B1K++;
+#endif /*Enable_BillStack*/
+
+			// 紙幣受け入れ指示
+			data[0] = 0x10;
+			data[1] = 0x21;
+			data[2] = 0x00;
+			size=3;
+			result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+		}
+	}
+}
+
+/////////////////////////////////////////////////////////////////////////////
+static int PaPay_getRemainAmount_()
+{
+	int nRemainAmount = (g_dataCM.IN.C10 * 10) + (g_dataCM.IN.C50 * 50) + (g_dataCM.IN.C100 * 100) + (g_dataCM.IN.C500 * 500);
+	if( g_bBV ){
+#if Enable_BillStack
+		nRemainAmount += (g_creditBV * 1000);
+#else
+		nRemainAmount += (g_dataBV.IN.B1K * 1000);
+#endif /*Enable_BillStack*/
+	}
+	return nRemainAmount;
+}
+static int PaPay_isBusy_()
+{
+	if( !(g_dataCM.Status & CMSTS_InAble) ) /*硬貨受け入れ不可?*/
+		return 1;
+	if( g_dataCM.Status & CMSTS_Inventory ) /*インベントリ中?*/
+		return 1;
+	if( g_dataCM.Error & CMERR_Generic ) /*代表異常?*/
+		return 1;
+	if( g_bBV ){
+		//if( !(g_dataBV.Status & BVSTS_InAble) ) /*紙幣受入れ不可?*/
+		//	return 1;
+		if( g_dataBV.Error & BVERR_Generic ) /*代表異常?*/
+			return 1;
+	}
+	return 0;
+}
+static int PaPay_isError_()
+{
+	if( g_dataCM.Error & CMERR_Generic ) /*代表異常?*/
+		return 1;
+	if( g_bBV ){
+		if( g_dataBV.Error & BVERR_Generic ) /*代表異常?*/
+			return 1;
+	}
+	return 0;
+}
+static const char *PaPay_getErrorString_()
+{
+	if( g_dataCM.Error & CMERR_Generic )
+		return "CM:代表異常";
+	if( g_dataCM.Error & CMERR_Workable )
+		return "CM:動作可";
+	if( g_dataCM.Error & CMERR_Acepter )
+		return "CM:アクセプター異常";
+	if( g_dataCM.Error & CMERR_EmptySWC10 )
+		return "CM:エンプティスイッチ異常(10円)";
+	if( g_dataCM.Error & CMERR_EmptySWC50 )
+		return "CM:エンプティスイッチ異常(50円)";
+	if( g_dataCM.Error & CMERR_EmptySWC100 )
+		return "CM:エンプティスイッチ異常(100円)";
+	if( g_dataCM.Error & CMERR_EmptySWC500 )
+		return "CM:エンプティスイッチ異常(500円)";
+	if( g_dataCM.Error & CMERR_ReturnLever )
+		return "CM:返却スイッチ異常";
+	if( g_dataCM.Error & CMERR_Payout )
+		return "CM:コイン払い出し不良";
+	if( g_dataCM.Error & CMERR_SafetySW )
+		return "CM:セーフティスイッチ異常";
+	if( g_dataCM.Error & CMERR_PulseSW )
+		return "CM:パルススイッチ異常";
+
+	if( g_bBV ){
+		if( g_dataBV.Error & BVERR_Generic )
+			return "BV:代表異常";
+		if( g_dataBV.Error & BVERR_Identify )
+			return "BV:識別部異常";
+		if( g_dataBV.Error & BVERR_Stacker )
+			return "BV:スタッカー異常";
+		if( g_dataBV.Error & BVERR_Jam )
+			return "BV:札詰り";
+		if( g_dataBV.Error & BVERR_Payout )
+			return "BV:紙幣払い出し異常";
+		if( g_dataBV.Error & BVERR_BoxFull )
+			return "BV:金庫満杯";
+	}
+	return "";
+}
+/*
+	指定金額を返却
+*/
+static int PaPay_payOut_(int payout)
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+	int BV_payout = 0;
+
+	// 硬貨受け入れ禁止指示
+	data[0] = 0x00; /*コインメック コントロール*/
+	data[1] = 0x00; /*CREM OFF*/
+	size = 2;
+	result = CBEZTxRx( 0x63, &size, data ); //出力指令
+
+	if( g_bBV ){
+		// 紙幣受け入れ禁止指示
+		data[0]=0x10;
+		data[1]=0x00;
+		data[2]=0x00;
+		size=3;
+		result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+
+		do{
+			// 後続金なしフラグチェック
+			size = 0;
+			result = CBEZTxRx( 0x59, &size, data ); //一括要求
+			updateBV( data, size );
+		} while( (g_dataBV.Status & BVSTS_NoSubsequent)==0 );
+	}
+
+	if( g_bBV ){
+		/* 1000円札が入っている & お釣りが1000円を超えている場合 1000円返却 */
+#if Enable_BillStack
+		if( g_creditBV != 0 )
+#else
+		if( g_dataBV.IN.B1K != 0 )
+#endif /*Enable_BillStack*/
+		{
+			if( payout >= 1000 ){
+				payout -= 1000;
+				BV_payout = 1;
+			}
+		}
+	}
+
+	if( payout ){
+		// 払い出し可能フラグチェック
+		do{
+			size = 0;
+			result = CBEZTxRx( 0x61, &size, data ); //一括要求
+			updateCM( data, size );
+		} while( (g_dataCM.Status & CMSTS_OutAble)==0 );
+
+		// 返金
+		data[0] = 0x01; /*返金金額*/
+		data[1] = ((payout/10)%10)<<4;
+		data[2] = (((payout/1000)%10)<<4) | ((payout/100)%10);
+		data[3] = ((payout/10000)%10);
+		size = 4;
+		result = CBEZTxRx( 0x63, &size, data ); //出力指令
+
+		// 払い出し完了フラグチェック
+		do{
+			size = 0;
+			result = CBEZTxRx( 0x61, &size, data ); //一括要求
+			updateCM( data, size );
+		} while( (g_dataCM.Status & CMSTS_OutDone)==0 );
+	}
+
+	if( g_bBV ){
+		if( BV_payout ){
+			// 返金
+			data[0]=0x11;
+			data[1]=0x00;
+			data[2]=0x10;
+			data[3]=0x00;
+			data[4]=0x00;
+			size = 5;
+			result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+		}
+	}
+
+	// 決済(投入金クリア)
+	data[0] = 0x00; /*コインメック制御*/
+	data[1] = 0x02; /*CREM OFF & 投入金クリア */
+	size = 2;
+	result = CBEZTxRx( 0x63, &size, data ); //出力指令
+	do{
+		// クリア済みチェック
+		size = 0;
+		result = CBEZTxRx( 0x61, &size, data ); //一括要求
+		updateCM( data, size );
+	} while( (g_dataCM.Status & CMSTS_ClearDone)==0 );
+
+	if( g_bBV ){
+		// 決済
+		data[0] = 0x10;
+		data[1] = 0x02;
+		data[2] = 0x00;
+		size = 3;
+		result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+		do{
+			// クリア済みチェック
+			size = 0;
+			result = CBEZTxRx( 0x59, &size, data ); //一括要求
+			updateBV( data, size );
+		} while( (g_dataBV.Status & BVSTS_ClearDone)==0 );
+	}
+
+	return 1;
+}
+
+static int PaPay_tradeStart_()
+{
+	int result;
+	int size = 0;
+	BYTE *data = g_data;
+
+	g_nErrorCode = 0;
+	g_nPaymentAmount = 0;
+
+	// 硬貨受け入れ指示
+	data[0] = 0x00; /*コインメック制御*/
+	data[1] = 0x01; /*CREM ON*/
+	/*
+	CREM ON:
+		全金種の受入れを可能とします。 
+		ただし､コインメックが次の状態にある場合を除きます｡ 
+		a. 投入コインにより枚数制限に達した時 
+		b. つり銭払い出し中 
+		c. インベントリ動作中 
+		d. 特定故障発生時 
+		e. 返却操作スイッチ ON 時 
+		f. 電源投入時(スタート時) 
+	*/
+	size = 2;
+	result = CBEZTxRx( 0x63, &size, data ); //出力指令
+
+	if( g_bBV ){
+		// 紙幣受け入れ指示
+		data[0] = 0x10;
+		data[1] = 0x21;
+		data[2] = 0x00;
+		size = 3;
+		result = CBEZTxRx( 0x5B, &size, data ); //出力司令
+	}
+
+	return 1;
+}
+/////////////////////////////////////////////////////////////////////////////
+#ifdef __cplusplus
+extern "C" {
+#endif
+int PaPay_start()
+{
+	// USBポートオープン
+	g_ftHandle = OpenComPort();
+	if( !g_ftHandle )
+		return 0;
+
+	// CBEZ存在確認
+	if( !CheckCBEZ() )
+		goto EXIT;
+
+	// C/Mスタンバイ
+	if( !StandbyCM() )
+		goto EXIT;
+
+	// B/Vスタンバイ
+	if( StandbyBV() )
+		g_bBV = 1;
+
+	return 1;
+
+EXIT:
+	if( g_ftHandle ){
+		FT_Close( g_ftHandle );
+		g_ftHandle = NULL;
+	}
+	return 0;
+}
+int PaPay_end()
+{
+	if( g_ftHandle ){
+		int result;
+		int size = 0;
+		BYTE *data = g_data;
+
+		// SYN継続停止
+		data[0] = 0x70; /*CBEZ コントロール*/
+		data[1] = 0x02; /*SYN 信号を直ちに停止*/
+		size = 2;
+		result = CBEZTxRx( 0xF3, &size, data );
+
+		FT_Close( g_ftHandle );
+		g_ftHandle = NULL;
+	}
+	return 0;
+}
+int PaPay_getInt(const char *name)
+{
+	if( !g_ftHandle )
+		return 0;
+
+	PaPay_idle_();
+
+	int ret = 0;
+	if( !strcmp(name, "Busy") )
+		ret = PaPay_isBusy_();
+	else if( !strcmp(name, "Error") )
+		ret = PaPay_isError_();
+	else if( !strcmp(name, "ErrorCode") )
+		ret = g_nErrorCode;
+	else if( !strcmp(name, "RemainAmount") ){
+		ret = PaPay_getRemainAmount_();
+		//printf("RemainAmount=%d\n", ret);
+	}
+	else if( !strcmp(name, "BV") )
+		ret = g_bBV;
+	else if( !strcmp(name, "C10") )
+		ret = g_dataCM.OUTABLE.C10;
+	else if( !strcmp(name, "C50") )
+		ret = g_dataCM.OUTABLE.C50;
+	else if( !strcmp(name, "C100") )
+		ret = g_dataCM.OUTABLE.C100;
+	else if( !strcmp(name, "C500") )
+		ret = g_dataCM.OUTABLE.C500;
+	else if( !strcmp(name, "B1000") )
+		ret = g_dataBV.OUTABLE.B1K;
+	else if( !strcmp(name, "INC10") )
+		ret = g_dataCM.IN.C10;
+	else if( !strcmp(name, "INC50") )
+		ret = g_dataCM.IN.C50;
+	else if( !strcmp(name, "INC100") )
+		ret = g_dataCM.IN.C100;
+	else if( !strcmp(name, "INC500") )
+		ret = g_dataCM.IN.C500;
+	else if( !strcmp(name, "INB1000") ){
+#if Enable_BillStack
+		ret = g_creditBV;
+#else
+		ret = g_dataBV.IN.B1K;
+#endif /*Enable_BillStack*/
+	}
+	else if( !strcmp(name, "CMInAble") )
+		ret = (g_dataCM.Status & CMSTS_InAble)? 1: 0;
+	else if( !strcmp(name, "CMInventory") )
+		ret = (g_dataCM.Status & CMSTS_Inventory)? 1: 0;
+	else if( !strcmp(name, "CMOutAble") )
+		ret = (g_dataCM.Status & CMSTS_OutAble)? 1: 0;
+	else if( !strcmp(name, "ReturnLever") )
+		ret = (g_dataCM.Status & CMSTS_ReturnLever)? 1: 0;
+	else if( !strcmp(name, "CMOutDone") )
+		ret = (g_dataCM.Status & CMSTS_OutDone)? 1: 0;
+	else if( !strcmp(name, "CMClearDone") )
+		ret = (g_dataCM.Status & CMSTS_ClearDone)? 1: 0;
+	else if( !strcmp(name, "CMDisableInventory") )
+		ret = (g_dataCM.Status & CMSTS_DisableInventory)? 1: 0;
+	else if( !strcmp(name, "CMChangeChange") )
+		ret = (g_dataCM.Status & CMSTS_ChangeChange)? 1: 0;
+	else if( !strcmp(name, "BVInAble") )
+		ret = (g_dataBV.Status & BVSTS_InAble)? 1: 0;
+	else if( !strcmp(name, "BVCollecting") )
+		ret = (g_dataBV.Status & BVSTS_Collecting)? 1: 0;
+	else if( !strcmp(name, "BVNoSubsequent") )
+		ret = (g_dataBV.Status & BVSTS_NoSubsequent)? 1: 0;
+	else if( !strcmp(name, "BVOutDone") )
+		ret = (g_dataBV.Status & BVSTS_OutDone)? 1: 0;
+	else if( !strcmp(name, "BVClearDone") )
+		ret = (g_dataBV.Status & BVSTS_ClearDone)? 1: 0;
+	else if( !strcmp(name, "BVIdentifyProgress") )
+		ret = (g_dataBV.Status & BVSTS_IdentifyProgress)? 1: 0;
+	else if( !strcmp(name, "BVCollectingProgress") )
+		ret = (g_dataBV.Status & BVSTS_CollectingProgress)? 1: 0;
+	else if( !strcmp(name, "BVRefundProgress") )
+		ret = (g_dataBV.Status & BVSTS_RefundProgress)? 1: 0;
+	else if( !strcmp(name, "BVPullOut") )
+		ret = (g_dataBV.Status & BVSTS_PullOut)? 1: 0;
+
+	return ret;
+}
+int PaPay_setInt(const char *name,int value)
+{
+	if( !g_ftHandle )
+		return 0;
+	int ret = 0;
+	if( !strcmp(name, "PaymentAmount") ){
+		g_nPaymentAmount = value;
+		ret = 1;
+	}
+	return ret;
+}
+const char *PaPay_getString(const char *name)
+{
+	const char *ret = "";
+	if( !strcmp(name, "Error") )
+		ret = PaPay_getErrorString_();
+	return ret;
+}
+int PaPay_setString(const char *name,const char *value)
+{
+	return 0;
+}
+int PaPay_exec(const char *name)
+{
+	if( !g_ftHandle )
+		return 0;
+	int ret = 0;
+	if( !strcmp(name, "TradeStart") ){
+		ret = PaPay_tradeStart_();
+	}
+	else if( !strcmp(name, "Pay") ){
+		int nRemainAmount = PaPay_getRemainAmount_();
+		if( nRemainAmount >= g_nPaymentAmount ){
+			int payout = nRemainAmount - g_nPaymentAmount;
+			ret = PaPay_payOut_( payout );
+		}
+	}
+	else if( !strcmp(name, "PayBack") ){
+		int nRemainAmount = PaPay_getRemainAmount_();
+		if( nRemainAmount ){
+			ret = PaPay_payOut_( nRemainAmount );
+		}
+	}
+	return ret;
+}
+#ifdef __cplusplus
+}
+#endif
+
